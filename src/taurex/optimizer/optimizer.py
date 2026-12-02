@@ -1058,6 +1058,34 @@ class Optimizer(Logger, Citable):
 
         return solution_dict
 
+    def _derived_values_for_sample(
+        self, parameters: npt.NDArray[np.float64]
+    ) -> t.Tuple[t.List[float], t.Optional[str]]:
+        """Compute derived parameter values for a single sample.
+
+        A rare failure (exception, overflow) for a single sample must not
+        abort the whole post-processing, so on failure NaN is returned for
+        every derived parameter.
+
+        Parameters
+        ----------
+        parameters : npt.NDArray[np.float64]
+            Fitting parameter values of the sample.
+
+        Returns
+        -------
+        t.Tuple[t.List[float], t.Optional[str]]
+            Derived values (NaN on failure) and the error message, or
+            ``None`` if the computation succeeded.
+
+        """
+        try:
+            self.update_model(parameters)
+            self._model.initialize_profiles()
+            return self.derived_values, None
+        except Exception as e:
+            return [np.nan] * len(self.derived_names), f"{type(e).__name__}: {e}"
+
     def compute_derived_trace(self, solution: int) -> t.Dict[str, AnyValType]:
         """Computes derived parameters from traces.
 
@@ -1086,6 +1114,8 @@ class Optimizer(Logger, Citable):
         num_procs = mpi.nprocs()
 
         count = 0
+        num_failed = 0
+        first_error = None
 
         derived_param = {p: ([], []) for p in self.derived_names}
 
@@ -1104,11 +1134,16 @@ class Optimizer(Logger, Citable):
 
             parameters = samples[idx]
             weight = weights[idx]
-            self.update_model(parameters)
-            self._model.initialize_profiles()
+            # Keep the original weight even if the sample failed: the MPI
+            # reordering below matches samples by weight. The weight of
+            # failed (NaN) samples is zeroed after the reordering.
+            values, error = self._derived_values_for_sample(parameters)
+            if error is not None:
+                num_failed += 1
+                first_error = first_error or error
             for p, v in zip(
                 self.derived_names,
-                self.derived_values,
+                values,
                 strict=True,
             ):
                 derived_param[p][0].append(v)
@@ -1122,6 +1157,23 @@ class Optimizer(Logger, Citable):
 
         # Release memory after all derived computations complete
         trim_memory()
+
+        # Gather failures from all ranks: the logger only prints on rank 0.
+        # Must be called by every rank (not inside an if) or MPI hangs.
+        total_failed = mpi.allreduce(num_failed, op="SUM")
+        all_errors = mpi.allreduce(
+            [first_error] if first_error is not None else [], op="SUM"
+        )
+        if total_failed > 0:
+            enableLogging()
+            self.warning(
+                "Derived parameters failed for %s of %s sample(s) "
+                "(first error: %s). These are stored as NaN with zero weight.",
+                total_failed,
+                len_samples,
+                all_errors[0],
+            )
+            disableLogging()
 
         result_dict = {}
 
@@ -1139,13 +1191,27 @@ class Optimizer(Logger, Citable):
             all_weight[sorted_weights] = all_weight[all_weight_sort]
             all_trace[sorted_weights] = all_trace[all_weight_sort]
 
+            # Only now (after reordering) give failed samples (NaN) and
+            # overflows (inf) zero weight, and exclude them from statistics.
+            valid = np.isfinite(all_trace)
+            all_weight[~valid] = 0.0
+
+            if not np.any(valid) or np.sum(all_weight[valid]) <= 0:
+                enableLogging()
+                self.warning(
+                    "Derived parameter %s has no valid samples, skipping it.",
+                    param,
+                )
+                disableLogging()
+                continue
+
             q_16, q_50, q_84 = quantile_corner(
-                np.array(all_trace),
+                all_trace[valid],
                 [0.16, 0.5, 0.84],
-                weights=np.array(all_weight),
+                weights=all_weight[valid],
             )
 
-            mean = np.average(all_trace, weights=all_weight, axis=0)
+            mean = np.average(all_trace[valid], weights=all_weight[valid], axis=0)
 
             derived = {
                 "value": q_50,
