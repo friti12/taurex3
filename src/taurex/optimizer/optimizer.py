@@ -1114,7 +1114,7 @@ class Optimizer(Logger, Citable):
         num_procs = mpi.nprocs()
 
         count = 0
-        num_failed = 0
+        failed_samples = []
         first_error = None
 
         derived_param = {p: ([], []) for p in self.derived_names}
@@ -1139,7 +1139,7 @@ class Optimizer(Logger, Citable):
             # failed (NaN) samples is zeroed after the reordering.
             values, error = self._derived_values_for_sample(parameters)
             if error is not None:
-                num_failed += 1
+                failed_samples.append(idx)
                 first_error = first_error or error
             for p, v in zip(
                 self.derived_names,
@@ -1160,17 +1160,18 @@ class Optimizer(Logger, Citable):
 
         # Gather failures from all ranks: the logger only prints on rank 0.
         # Must be called by every rank (not inside an if) or MPI hangs.
-        total_failed = mpi.allreduce(num_failed, op="SUM")
+        failed_samples = sorted(mpi.allreduce(failed_samples, op="SUM"))
         all_errors = mpi.allreduce(
             [first_error] if first_error is not None else [], op="SUM"
         )
-        if total_failed > 0:
+        if failed_samples:
             enableLogging()
             self.warning(
-                "Derived parameters failed for %s of %s sample(s) "
+                "Derived parameters failed for %s of %s sample(s) %s "
                 "(first error: %s). These are stored as NaN with zero weight.",
-                total_failed,
+                len(failed_samples),
                 len_samples,
+                failed_samples,
                 all_errors[0],
             )
             disableLogging()

@@ -583,7 +583,7 @@ def test_compute_derived_trace_failed_sample(monkeypatch, nprocs):
 
     # Failures from all ranks are summed, with the first error message.
     assert optimizers[0].warnings == [
-        "Derived parameters failed for 1 of 5 sample(s) "
+        "Derived parameters failed for 1 of 5 sample(s) [1] "
         "(first error: OverflowError: boom). "
         "These are stored as NaN with zero weight."
     ]
