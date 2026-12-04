@@ -1,8 +1,10 @@
 """Test optimizer base class."""
 
 import math
+import threading
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import note
@@ -463,3 +465,150 @@ def test_optimizer_derived(m, c):
     assert "mplusc" in opt.derived_names
     assert opt.derived_values[opt.derived_names.index("mplusc")] == m + c
     assert "mplusc_derived" not in opt.fit_names
+
+
+# Fake data for compute_derived_trace: sample x has derived value x**2.
+# Sample x=2 has the largest weight, so zeroing its weight *before* the MPI
+# reordering (which matches samples by weight) would scramble the trace.
+DERIVED_SAMPLES = [[1.0], [2.0], [3.0], [4.0], [5.0]]
+DERIVED_WEIGHTS = [0.10, 0.30, 0.05, 0.20, 0.25]
+
+
+class _DerivedOptimizer:
+    """Minimal stand-in for an optimizer with one derived parameter ``x2``."""
+
+    derived_names = ["x2"]
+    _derived_values_for_sample = Optimizer._derived_values_for_sample
+
+    def __init__(self, fail_on=(), inf_on=()):
+        self._fail_on = set(fail_on)
+        self._inf_on = set(inf_on)
+        self._current = None
+        self._model = SimpleNamespace(initialize_profiles=lambda: None)
+        self.warnings = []
+
+    def get_samples(self, solution):
+        return np.array(DERIVED_SAMPLES)
+
+    def get_weights(self, solution):
+        return np.array(DERIVED_WEIGHTS)
+
+    def update_model(self, parameters):
+        if parameters[0] in self._fail_on:
+            raise OverflowError("boom")
+        self._current = parameters[0]
+
+    @property
+    def derived_values(self):
+        if self._current in self._inf_on:
+            return [np.inf]
+        return [self._current**2]
+
+    def info(self, *args, **kwargs):
+        pass
+
+    def warning(self, message, *args):
+        self.warnings.append(message % args)
+
+
+def _run_derived_on_ranks(monkeypatch, nprocs, **optimizer_kwargs):
+    """Run compute_derived_trace on ``nprocs`` fake MPI ranks (one thread each).
+
+    The fake ``allreduce`` behaves like mpi4py's: every rank must call it
+    (a barrier waits for all of them, and times out instead of hanging), lists
+    are concatenated in rank order and numbers are summed.
+    """
+    import taurex.mpi
+
+    barrier = threading.Barrier(nprocs, timeout=10)
+    slots = [None] * nprocs
+    local = threading.local()
+
+    def allreduce(value, op):
+        slots[local.rank] = value
+        barrier.wait()
+        if isinstance(value, list):
+            result = [item for slot in slots for item in slot]
+        else:
+            result = sum(slots)
+        barrier.wait()  # everyone has read the slots before they are reused
+        return result
+
+    monkeypatch.setattr(taurex.mpi, "get_rank", lambda: local.rank)
+    monkeypatch.setattr(taurex.mpi, "nprocs", lambda: nprocs)
+    monkeypatch.setattr(taurex.mpi, "allreduce", allreduce)
+
+    optimizers = [_DerivedOptimizer(**optimizer_kwargs) for _ in range(nprocs)]
+    results = {}
+    errors = {}
+
+    def worker(rank):
+        local.rank = rank
+        try:
+            results[rank] = Optimizer.compute_derived_trace(optimizers[rank], 0)
+        except Exception as e:  # reported in the main thread
+            errors[rank] = e
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(nprocs)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == {}
+    return results, optimizers
+
+
+@pytest.mark.parametrize("nprocs", [1, 2, 3])
+def test_compute_derived_trace_failed_sample(monkeypatch, nprocs):
+    """A failing sample is stored as NaN in place and excluded from stats."""
+    from taurex.util import quantile_corner
+
+    results, optimizers = _run_derived_on_ranks(monkeypatch, nprocs, fail_on={2.0})
+
+    valid_trace = np.array([1.0, 9.0, 16.0, 25.0])
+    valid_weights = np.array([0.10, 0.05, 0.20, 0.25])
+    q_16, q_50, q_84 = quantile_corner(valid_trace, [0.16, 0.5, 0.84], valid_weights)
+
+    for rank in range(nprocs):
+        derived = results[rank]["x2_derived"]
+        # Same order as the samples, NaN exactly where the sample failed.
+        np.testing.assert_array_equal(derived["trace"], [1.0, np.nan, 9.0, 16.0, 25.0])
+        assert derived["value"] == pytest.approx(q_50)
+        assert derived["sigma_m"] == pytest.approx(q_50 - q_16)
+        assert derived["sigma_p"] == pytest.approx(q_84 - q_50)
+        assert derived["mean"] == pytest.approx(
+            np.average(valid_trace, weights=valid_weights)
+        )
+
+    # Failures from all ranks are summed, with the first error message.
+    assert optimizers[0].warnings == [
+        "Derived parameters failed for 1 of 5 sample(s) [1] "
+        "(first error: OverflowError: boom). "
+        "These are stored as NaN with zero weight."
+    ]
+
+
+def test_compute_derived_trace_excludes_inf(monkeypatch):
+    """An overflow returning inf (no exception) is excluded from stats."""
+    results, optimizers = _run_derived_on_ranks(monkeypatch, 2, inf_on={4.0})
+
+    derived = results[0]["x2_derived"]
+    np.testing.assert_array_equal(derived["trace"], [1.0, 4.0, 9.0, np.inf, 25.0])
+    assert np.isfinite(derived["value"])
+    assert derived["mean"] == pytest.approx(
+        np.average([1.0, 4.0, 9.0, 25.0], weights=[0.10, 0.30, 0.05, 0.25])
+    )
+    assert optimizers[0].warnings == []
+
+
+def test_compute_derived_trace_all_samples_fail(monkeypatch):
+    """If no sample is valid the derived parameter is skipped, not crashed on."""
+    all_samples = {s[0] for s in DERIVED_SAMPLES}
+    results, optimizers = _run_derived_on_ranks(monkeypatch, 2, fail_on=all_samples)
+
+    assert results[0] == {}
+    assert results[1] == {}
+    assert optimizers[0].warnings[-1] == (
+        "Derived parameter x2 has no valid samples, skipping it."
+    )
