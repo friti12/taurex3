@@ -17,7 +17,7 @@
 [status]: https://pypi.org/project/taurex/
 [python version]: https://pypi.org/project/taurex
 [read the docs]: https://taurex3.readthedocs.io/
-[dev-docs]: https://ucl-exoplanets.github.io/taurex3/
+[dev-docs]: https://taurex-space.github.io/taurex3/
 [tests]: https://github.com/ucl-exoplanets/taurex3/actions?workflow=Tests
 [codecov]: https://app.codecov.io/gh/ucl-exoplanets/taurex3
 [pre-commit]: https://github.com/pre-commit/pre-commit
@@ -56,4 +56,7 @@ please [file an issue] along with a detailed description.
 
 [license]: https://github.com/ucl-exoplanets/taurex3/blob/main/LICENSE
 [contributor guide]: https://github.com/ucl-exoplanets/taurex3/blob/main/CONTRIBUTING.md
-[documentation]: https://ucl-exoplanets.github.io/taurex3/index.html
+[documentation]: https://taurex-space.github.io/taurex3/index.html
+[pip]: https://pip.pypa.io/
+[pypi]: https://pypi.org/project/taurex/
+[file an issue]: https://github.com/taurex-space/taurex3/issues
